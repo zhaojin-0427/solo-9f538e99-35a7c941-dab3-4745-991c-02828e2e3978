@@ -12,9 +12,13 @@ services:
       - ./data:/data:ro
       # 低读量档唯一落盘区（命名卷，磁盘后备，不占内存配额）
       - spill:/spill
+      # 按镜像文件名的累计实读额度账本：强停/重启后已扣字节延续
+      - quota-state:/state
     environment:
       IMAGE_ROOT: /data
       SPILL_DIR: /spill
+      QUOTA_STATE_DIR: /state
+      QUOTA_FLUSH_BYTES: "1048576"
       CHUNK_BYTES: "1048576"
       FAT_PAGE_BYTES: "32768"
     mem_limit: 128m          # 容器硬上限；应用自测峰值 RSS 约 65 MiB（见 README）
@@ -29,3 +33,4 @@ services:
 
 volumes:
   spill:
+  quota-state:

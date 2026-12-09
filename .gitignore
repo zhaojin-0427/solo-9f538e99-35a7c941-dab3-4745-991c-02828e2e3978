@@ -8,3 +8,6 @@ spill/*
 test_out/
 bootstrap/
 *.wav
+.quota-state/
+.quota-state-local/
+.pydeps/

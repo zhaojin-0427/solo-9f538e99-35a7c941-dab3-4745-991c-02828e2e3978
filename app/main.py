@@ -10,13 +10,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import resource
 import threading
 import time
 import uuid
 from array import array
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Iterator, Optional
@@ -27,7 +28,14 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 
 from . import audio
-from .config import CHUNK_BYTES, FAT_PAGE_BYTES, IMAGE_ROOT, SPILL_DIR
+from .config import (
+    CHUNK_BYTES,
+    FAT_PAGE_BYTES,
+    IMAGE_ROOT,
+    SPILL_DIR,
+    QUOTA_FLUSH_BYTES,
+    QUOTA_STATE_DIR,
+)
 from .fat16 import (
     ChainError,
     FatError,
@@ -37,6 +45,7 @@ from .fat16 import (
     open_fat16,
     walk_fat_chain,
 )
+from .quota import QUOTA, QuotaExceeded
 from .reader import CountingReader
 
 # 预算（字节），与任务约束一致
@@ -89,8 +98,10 @@ class Job:
     id: str
     started_at: float
     mode: str
-    status: str = "running"                     # running|succeeded|rejected|error
+    status: str = "running"                     # running|succeeded|rejected|error|aborted|quota_exceeded
     detail: str = ""
+    image: str = ""                             # 请求中的镜像文件名（原始入参）
+    image_key: str = ""                         # 账本使用的 IMAGE_ROOT 相对键
     image_bytes_read: int = 0
     body_bytes_written: int = 0      # WAV 正文实际写盘字节（zero-tmp 恒为 0）
     body_bytes_served: int = 0       # WAV 正文经 HTTP 发出的字节（下载阶段累计）
@@ -98,6 +109,7 @@ class Job:
     digest_left: str = ""
     digest_right: str = ""
     pair: Optional[dict] = None
+    quota: Optional[dict] = None               # 作业终态时该镜像的额度快照
     reader: Optional[CountingReader] = field(default=None, repr=False)
     tmp_path: Optional[Path] = None
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -108,7 +120,11 @@ class Job:
         return {
             "job_id": self.id,
             "status": self.status,
+            "reason": self.status,
+            "quota_exceeded": self.status == "quota_exceeded",
+            "quota_reason": self.detail if self.status == "quota_exceeded" else "",
             "mode": self.mode,
+            "image": self.image,
             "detail": self.detail,
             "image_bytes_read": self.image_bytes_read,
             "image_bytes_read_mib": round(self.image_bytes_read / 2 ** 20, 3),
@@ -120,6 +136,7 @@ class Job:
             "digest_left": self.digest_left,
             "digest_right": self.digest_right,
             "pair": self.pair,
+            "quota": self.quota,
             "budgets_ok": (
                 self.image_bytes_read <= read_budget
                 and self.body_bytes_written <= write_budget
@@ -133,8 +150,8 @@ JOBS: dict[str, Job] = {}
 JOBS_LOCK = threading.Lock()
 
 
-def _new_job(mode: str) -> Job:
-    job = Job(id=uuid.uuid4().hex, started_at=time.time(), mode=mode)
+def _new_job(mode: str, image: str = "") -> Job:
+    job = Job(id=uuid.uuid4().hex, started_at=time.time(), mode=mode, image=image)
     with JOBS_LOCK:
         JOBS[job.id] = job
         # 进程内只保留最近 100 个作业，避免长期运行无限增长
@@ -144,7 +161,8 @@ def _new_job(mode: str) -> Job:
     return job
 
 
-def _safe_image_path(name: str) -> Path:
+def _resolve_image(name: str) -> tuple[Path, str]:
+    """校验镜像文件名并返回 (解析后的绝对路径, 账本键=IMAGE_ROOT 相对 POSIX 路径)。"""
     if not name or name in (".", ".."):
         raise HTTPException(status_code=400, detail="镜像文件名非法")
     p = Path(name)
@@ -152,9 +170,14 @@ def _safe_image_path(name: str) -> Path:
         raise HTTPException(status_code=400, detail="只允许给出 IMAGE_ROOT 内的相对文件名")
     full = (IMAGE_ROOT / p).resolve()
     try:
-        full.relative_to(IMAGE_ROOT)
+        key = full.relative_to(IMAGE_ROOT).as_posix()
     except ValueError:
         raise HTTPException(status_code=400, detail="镜像路径越出 IMAGE_ROOT")
+    return full, key
+
+
+def _safe_image_path(name: str) -> Path:
+    full, _key = _resolve_image(name)
     if not full.is_file():
         raise HTTPException(status_code=404, detail=f"镜像 {name} 不存在或不是普通文件")
     return full
@@ -200,21 +223,42 @@ def _choose_pair(
 
 # ---------------------------------------------------------------- 服务主体
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # 优雅关停（SIGTERM / docker stop / compose restart）时把额度账本落盘，
+    # 缩小与强停之间的累计扣减偏差。
+    try:
+        yield
+    finally:
+        QUOTA.flush()
+
+
 app = FastAPI(
     title="FAT16 双路 PCM 录音取回服务",
-    version="1.0.0",
-    description="只读 FAT16 镜像，双分配表交叉配对簇链，双路 SHA-256 核准后发立体声 WAV。",
+    version="1.1.0",
+    description=(
+        "只读 FAT16 镜像，双分配表交叉配对簇链，双路 SHA-256 核准后发立体声 WAV；"
+        "并提供按镜像文件名的累计实读额度 API（PUT/GET /quota/{image}），"
+        "并发取回共用上限，强停重启后账本延续。"
+    ),
+    lifespan=lifespan,
 )
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "image_root": str(IMAGE_ROOT), "spill_dir": str(SPILL_DIR)}
+    return {"status": "ok", "image_root": str(IMAGE_ROOT), "spill_dir": str(SPILL_DIR),
+            "quota_state_dir": str(QUOTA_STATE_DIR)}
 
 
 @app.get("/counters/{job_id}")
 def counters(job_id: str) -> dict:
-    """随时查询某作业的镜像实读/正文实写字节（下载阶段实时刷新）。"""
+    """随时查询某作业的镜像实读/正文实写字节（下载阶段实时刷新）。
+
+    若该作业所属镜像设置了累计实读上限，返回体还带 ``quota`` 段：
+    本镜像所有并发作业共享的已扣/余量；作业因额度停止时
+    ``status == "quota_exceeded"`` 且 ``detail`` 标明限额原因。
+    """
     with JOBS_LOCK:
         job = JOBS.get(job_id)
     if job is None:
@@ -226,6 +270,10 @@ def counters(job_id: str) -> dict:
             snap["image_bytes_read_live_mib"] = round(
                 job.reader.bytes_read / 2 ** 20, 3
             )
+    if job.image_key:
+        q = QUOTA.snapshot(job.image_key)
+        if q is not None:
+            snap["quota"] = q
     return snap
 
 
@@ -246,8 +294,10 @@ def debug_memory() -> dict:
     }
 
 
-def _open_validated_image(path: Path) -> tuple[CountingReader, Fat16Image]:
-    reader = CountingReader(path)
+def _open_validated_image(
+    path: Path, image_key: str = "", job_id: str = ""
+) -> tuple[CountingReader, Fat16Image]:
+    reader = CountingReader(path, quota=QUOTA, image_key=image_key or None, job_id=job_id)
     try:
         img = open_fat16(reader)
     except FatError:
@@ -264,6 +314,14 @@ def _job_scope(job: Job, keep_reader: bool = False) -> Iterator[None]:
         if not keep_reader:
             _close_job_reader(job)
         raise
+    except QuotaExceeded as exc:
+        # 额度在响应头发出前（校验/哈希/低读量单遍构建阶段）耗尽：
+        # 作业标记限额原因，返回 429 结构化错误；本次超限读取未发生。
+        job.status = "quota_exceeded"
+        job.detail = exc.message
+        job.quota = QUOTA.snapshot(job.image_key)
+        _close_job_reader(job)
+        raise HTTPException(status_code=429, detail=exc.to_dict())
     except FatError as exc:
         job.status = "rejected"
         job.detail = str(exc)
@@ -281,16 +339,25 @@ def _job_scope(job: Job, keep_reader: bool = False) -> Iterator[None]:
 
 def _close_job_reader(job: Job) -> None:
     if job.reader is not None:
-        job.image_bytes_read = job.reader.bytes_read
-        job.reader.close()
+        reader = job.reader
+        # 先 close（其内部锁会等待在途 pread 完成），再取计数，
+        # 保证作业终态的 image_bytes_read 包含拆除瞬间已完成的在途读取。
+        reader.close()
+        job.image_bytes_read = reader.bytes_read
         job.reader = None
+        # 作业结束即把累计扣减落盘，缩短强停窗口。
+        if job.image_key:
+            QUOTA.flush()
 
 
 def _prepare(
     req: RetrieveRequest, job: Job
 ) -> tuple[Fat16Image, RootEntry, RootEntry, list[int], list[int], dict]:
-    path = _safe_image_path(req.image)
-    reader, img = _open_validated_image(path)
+    path, key = _resolve_image(req.image)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"镜像 {req.image} 不存在或不是普通文件")
+    job.image_key = key
+    reader, img = _open_validated_image(path, image_key=key, job_id=job.id)
     job.reader = reader
 
     left = find_root_entry(img, req.left_name)
@@ -332,8 +399,6 @@ def _zero_tmp_response(
             return None
 
     async def generator() -> AsyncIterator[bytes]:
-        import asyncio
-
         served = 0
         aborted = False
         try:
@@ -354,7 +419,19 @@ def _zero_tmp_response(
             job.detail = "摘要核准，流式直发（WAV 正文零落盘）"
             job.wav_bytes = served
         except GeneratorExit:
+            # 生成器被 aclose（客户端断连后 ASGI 回收响应体）
             aborted = True
+            raise
+        except asyncio.CancelledError:
+            # 响应任务因客户端断连被取消（可能正停在 to_thread 读块上）
+            aborted = True
+            raise
+        except QuotaExceeded as exc:
+            # 响应头与部分 WAV 已发出：无法再改状态码，只能中断连接，
+            # 客户端读到截断/连接重置即可识别为失败；作业查询标明限额原因。
+            job.status = "quota_exceeded"
+            job.detail = exc.message
+            job.quota = QUOTA.snapshot(job.image_key)
             raise
         except Exception as exc:
             job.status = "error"
@@ -364,7 +441,12 @@ def _zero_tmp_response(
             if aborted:
                 job.status = "aborted"
                 job.detail = f"客户端在下载 {served} 字节后断开"
-            # 下载阶段的实读也计入计数器；reader 生命周期延迟到流结束。
+            elif job.status == "running":
+                # 兜底：生成器经取消/回收等路径退出却未写终态时，按断开收尾，
+                # 避免作业永久停在 running 导致作业查询无法说明结果。
+                job.status = "aborted"
+                job.detail = f"下载中断（已发送 {served} 字节），已停止读盘"
+            # 下载阶段的实读也计入额度与计数器；reader 生命周期延迟到流结束。
             # zero-tmp 从不写盘：body_bytes_written 保持 0，只累计网络发送量。
             with job.lock:
                 job.body_bytes_served = served
@@ -476,6 +558,7 @@ def _low_io_retrieve(
         tmp,
         media_type="audio/wav",
         filename=f"stereo_{job.id}.wav",
+        headers={"X-Job-Id": job.id},
         background=BackgroundTask(_cleanup),
     )
 
@@ -485,8 +568,14 @@ def _low_io_retrieve(
 
 @app.post("/retrieve")
 def retrieve(req: RetrieveRequest, request: Request):
-    """按请求档取回立体声 WAV；任何校验不过返回 4xx 且不输出音频。"""
-    job = _new_job(req.mode)
+    """按请求档取回立体声 WAV；任何校验不过返回 4xx 且不输出音频。
+
+    若该镜像已用 ``PUT /quota/{image}`` 设置累计实读上限，所有读取
+    （含校验阶段与下载阶段）共享该上限；额度耗尽时停止读盘：
+    响应头未发出则返回 429 ``quota_exceeded``，已开始的流式下载则
+    中断连接，客户端可据截断与 ``/counters/{job_id}`` 的限额原因识别失败。
+    """
+    job = _new_job(req.mode, req.image)
     keep_reader = req.mode == "zero-tmp"
     with _job_scope(job, keep_reader=keep_reader):
         img, left, right, chain_l, chain_r, _pair = _prepare(req, job)
@@ -517,3 +606,269 @@ def retrieve(req: RetrieveRequest, request: Request):
             )
 
         return _low_io_retrieve(job, req, img, left, right, chain_l, chain_r)
+
+
+# ---------------------------------------------------------------- 累计实读额度 API
+#
+# 主契约（与任务描述对应）：
+#   PUT  /quota/{image}          设置该镜像的累计实读上限（JSON: limit_bytes 或
+#                                limit_mib；可选 reset=true 同时清零已扣）
+#   GET  /quota/{image}          查询 limit / charged（已扣）/ remaining（余量）
+#   POST /quota/{image}/reset    已扣清零、上限保留（用于“从空账”开始下一场景）
+#   DELETE /quota/{image}        删除账户（取消上限）
+#   GET  /quota                 列出全部镜像额度账户
+# 另注册 /quotas、/api/quota 前缀与 /usage、/status、/set、/limit 等常见别名，
+# 并接受 limit/max_bytes/cap_bytes/quota_bytes、limit_mb/cap_mib 等字段名，
+# 便于不同调用方按各自习惯对接；键的规范化与 POST /retrieve 的 image 完全一致。
+
+
+def _quota_key_or_400(image_name: str) -> str:
+    _full, key = _resolve_image(image_name)
+    return key
+
+
+def _coerce_limit(body: dict, query_bytes: Optional[int], query_mib: Optional[float]) -> tuple[int, bool]:
+    """从 JSON 体/查询参数的多种字段名与单位解析上限，返回 (字节数, 是否清零已扣)。"""
+    reset = bool(
+        body.get("reset")
+        or body.get("reset_charged")
+        or body.get("clear_charged")
+        or body.get("zero_charged")
+    )
+
+    raw_bytes = None
+    for field in (
+        "limit_bytes", "limit", "max_bytes", "cap_bytes", "quota_bytes",
+        "read_limit_bytes", "max_read_bytes", "byte_limit", "cap",
+    ):
+        if body.get(field) is not None:
+            raw_bytes = body.get(field)
+            break
+    if raw_bytes is None and query_bytes is not None:
+        raw_bytes = query_bytes
+
+    raw_mib = None
+    for field in ("limit_mib", "limit_mb", "cap_mib", "quota_mib", "max_mib", "limit_mib"):
+        if body.get(field) is not None:
+            raw_mib = body.get(field)
+            break
+    if raw_mib is None and query_mib is not None:
+        raw_mib = query_mib
+
+    if raw_bytes is not None:
+        try:
+            limit = int(raw_bytes)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"字节上限必须是整数，收到 {raw_bytes!r}")
+    elif raw_mib is not None:
+        try:
+            limit = int(round(float(raw_mib) * 2 ** 20))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"MiB 上限必须是数字，收到 {raw_mib!r}")
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="必须提供累计实读上限：JSON 体或查询参数中的 limit_bytes（字节）"
+                   "或 limit_mib（MiB），例如 {\"limit_bytes\": 306184192}（292 MiB）",
+        )
+    if limit < 0:
+        raise HTTPException(status_code=422, detail="额度上限不能为负")
+    return limit, reset
+
+
+def _quota_public(snap: dict, message: str = "") -> dict:
+    out = dict(snap)
+    out["ok"] = True
+    if message:
+        out["message"] = message
+    return out
+
+
+async def _set_quota_handler(
+    image_name: str,
+    request: Request,
+    limit_bytes: Optional[int] = None,
+    limit_mib: Optional[float] = None,
+) -> dict:
+    body: dict = {}
+    if "application/json" in request.headers.get("content-type", ""):
+        try:
+            parsed = await request.json()
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            body = parsed
+    key = _quota_key_or_400(image_name)
+    limit, reset = _coerce_limit(body, limit_bytes, limit_mib)
+    snap = QUOTA.set_limit(key, limit, reset_charged=reset)
+    return _quota_public(
+        snap,
+        f"已按镜像 {key} 设定累计实读上限 {limit} 字节（{limit // 2 ** 20} MiB）"
+        + ("，已扣字节同时清零" if reset else "，历史已扣继续累计"),
+    )
+
+
+async def _set_quota_body_handler(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict) or not body.get("image"):
+        raise HTTPException(status_code=400, detail="请求体必须是含 image 与 limit_bytes/limit_mib 的 JSON 对象")
+    key = _quota_key_or_400(str(body["image"]))
+    limit, reset = _coerce_limit(body, None, None)
+    snap = QUOTA.set_limit(key, limit, reset_charged=reset)
+    return _quota_public(snap, f"已按镜像 {key} 设定累计实读上限 {limit} 字节")
+
+
+def _get_quota_handler(image_name: str) -> dict:
+    key = _quota_key_or_400(image_name)
+    snap = QUOTA.snapshot(key)
+    if snap is None:
+        # 尚未设限：返回 enabled=false 的零账视图，便于调用方先查后设。
+        return {
+            "image": key,
+            "ok": True,
+            "enabled": False,
+            "limit_bytes": None,
+            "limit_mib": None,
+            "charged_bytes": 0,
+            "charged_mib": 0.0,
+            "remaining_bytes": None,
+            "remaining_mib": None,
+            "commit_window_bytes": QUOTA_FLUSH_BYTES,
+            "message": "该镜像尚未设定累计实读上限，取回不受额度限制",
+        }
+    return snap
+
+
+async def _reset_quota_handler(image_name: str) -> dict:
+    key = _quota_key_or_400(image_name)
+    snap = QUOTA.reset_charged(key)
+    if snap is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"镜像 {key} 尚未设置额度账户；请先 PUT /quota/{key} 设定上限",
+        )
+    return _quota_public(snap, f"镜像 {key} 已扣字节清零（上限 {snap['limit_bytes']} 不变）")
+
+
+async def _reset_quota_body_handler(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict) or not body.get("image"):
+        raise HTTPException(status_code=400, detail="请求体必须是含 image 的 JSON 对象")
+    key = _quota_key_or_400(str(body["image"]))
+    snap = QUOTA.reset_charged(key)
+    if snap is None:
+        raise HTTPException(status_code=404, detail=f"镜像 {key} 尚未设置额度账户")
+    return _quota_public(snap, f"镜像 {key} 已扣字节清零")
+
+
+def _delete_quota_handler(image_name: str) -> dict:
+    key = _quota_key_or_400(image_name)
+    existed = QUOTA.delete(key)
+    return {
+        "ok": True,
+        "image": key,
+        "removed": existed,
+        "message": "已删除额度账户，该镜像取回不再受累计额度限制"
+        if existed else "该镜像本就没有额度账户",
+    }
+
+
+def _list_quotas_handler(image: Optional[str] = None, name: Optional[str] = None) -> dict:
+    wanted = image or name
+    if wanted:
+        # GET /quota?image=recorder.img 等价于 GET /quota/recorder.img
+        key = _quota_key_or_400(wanted)
+        snap = QUOTA.snapshot(key)
+        if snap is None:
+            return {
+                "image": key, "ok": True, "enabled": False,
+                "limit_bytes": None, "charged_bytes": 0,
+                "remaining_bytes": None,
+                "message": "该镜像尚未设定累计实读上限",
+            }
+        return snap
+    snaps = QUOTA.list_snapshots()
+    return {"ok": True, "count": len(snaps), "quotas": snaps}
+
+
+# 静态集合路由先注册，避免被 /quota/{image_name} 抢占。
+app.add_api_route("/quota", _list_quotas_handler, methods=["GET"], tags=["quota"],
+                  operation_id="quota_list")
+app.add_api_route("/quotas", _list_quotas_handler, methods=["GET"], tags=["quota"],
+                  operation_id="quotas_list_alias")
+app.add_api_route("/quota", _set_quota_body_handler, methods=["POST"], tags=["quota"],
+                  operation_id="quota_set_body")
+app.add_api_route("/quota/limit", _set_quota_body_handler, methods=["POST"],
+                  tags=["quota"], operation_id="quota_set_limit_body_post")
+app.add_api_route("/quota/limit", _set_quota_body_handler, methods=["PUT"],
+                  tags=["quota"], operation_id="quota_set_limit_body_put")
+app.add_api_route("/quota/reset", _reset_quota_body_handler, methods=["POST"],
+                  tags=["quota"], operation_id="quota_reset_body")
+
+for _prefix in ("/quota", "/quotas", "/api/quota"):
+    _slug = _prefix.strip("/").replace("/", "_") or "quota"
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}", _set_quota_handler,
+        methods=["PUT"], tags=["quota"], operation_id=f"quota_set_put_{_slug}",
+        summary="按镜像文件名设定累计实读上限（limit_bytes 或 limit_mib）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}", _set_quota_handler,
+        methods=["POST"], tags=["quota"], operation_id=f"quota_set_post_{_slug}",
+        summary="按镜像文件名设定累计实读上限（POST 别名）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}", _get_quota_handler,
+        methods=["GET"], tags=["quota"],
+        operation_id=f"quota_get_{_slug}",
+        summary="查询某镜像已扣字节与余量",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}/reset", _reset_quota_handler,
+        methods=["POST"], tags=["quota"],
+        operation_id=f"quota_reset_{_slug}",
+        summary="已扣字节清零、上限保留（从空账开始）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}/usage", _get_quota_handler,
+        methods=["GET"], tags=["quota"],
+        operation_id=f"quota_usage_{_slug}",
+        summary="查询额度用量（GET /quota/{image} 的别名）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}/status", _get_quota_handler,
+        methods=["GET"], tags=["quota"],
+        operation_id=f"quota_status_{_slug}",
+        summary="查询额度状态（GET /quota/{image} 的别名）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}/limit", _get_quota_handler,
+        methods=["GET"], tags=["quota"],
+        operation_id=f"quota_limit_{_slug}",
+        summary="查询额度上限与用量（GET /quota/{image} 的别名）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}/set", _set_quota_handler,
+        methods=["POST"], tags=["quota"],
+        operation_id=f"quota_set_alias_post_{_slug}",
+        summary="设定上限（POST /quota/{image} 的别名）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}/set", _set_quota_handler,
+        methods=["PUT"], tags=["quota"],
+        operation_id=f"quota_set_alias_put_{_slug}",
+        summary="设定上限（PUT /quota/{image} 的别名）",
+    )
+    app.add_api_route(
+        f"{_prefix}/{{image_name}}", _delete_quota_handler,
+        methods=["DELETE"], tags=["quota"],
+        operation_id=f"quota_delete_{_slug}",
+        summary="删除额度账户（取消上限）",
+    )
+

@@ -5,14 +5,15 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     IMAGE_ROOT=/data \
-    SPILL_DIR=/spill
+    SPILL_DIR=/spill \
+    QUOTA_STATE_DIR=/state
 
 WORKDIR /srv
 
-# 非 root 运行；镜像目录只读挂载，spill 为独立可写卷
+# 非 root 运行；镜像目录只读挂载，spill 为可写临时卷，/state 为额度账本持久卷
 RUN useradd --create-home --uid 10001 appuser \
-    && mkdir -p /data /spill \
-    && chown -R appuser:appuser /spill /srv
+    && mkdir -p /data /spill /state \
+    && chown -R appuser:appuser /spill /state /srv
 
 COPY requirements.txt /srv/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
